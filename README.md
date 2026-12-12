@@ -1,0 +1,24 @@
+# herdr-app SSH Manager
+
+A small SSH host manager mod for the Herdr desktop app, in the spirit of Termix: keep a list of devices and open an SSH session to any of them in a new tab or split.
+
+## Features
+
+- Host list with search; ↑↓ to select, Enter or click to connect in a new tab
+- **Split**: open the session beside the current pane
+- Add / edit / delete hosts: name, host/IP, port, user, identity file, extra ssh options (e.g. `-J bastion`)
+- Hosts from `~/.ssh/config` are listed automatically (read-only; wildcards skipped, `Include` not followed)
+- Reachability dot per host (TCP check on the ssh port); hosts behind ProxyJump/ProxyCommand show grey
+- Passwords are never stored: ssh asks in the terminal (use keys or ssh-agent to skip it)
+- If ssh itself fails (exit 255) the pane stays open so the error can be read
+
+Saved hosts live in `~/.config/herdr-ssh/hosts.json` (mode 600).
+
+## Install
+
+```sh
+git clone git@github.com:fmarzuki/herdr-app-ssh-manager.git ~/.config/herdr-app/mods/ssh-manager
+herdr-app check ~/.config/herdr-app/mods/ssh-manager
+```
+
+Open it from the command palette: **SSH Manager** (dialog) or **SSH Manager (tab)**.

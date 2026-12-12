@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "SSH Manager",
+  "overlay": { "kind": "dialog", "width": 620, "height": 560 },
+  "palette": [
+    { "title": "SSH Manager", "command": "mod.open", "args": { "name": "ssh-manager" }, "words": "ssh remote server host connect" },
+    { "title": "SSH Manager (tab)", "command": "tab.new", "args": { "name": "SSH", "mod": "ssh-manager" }, "words": "ssh remote server host connect" }
+  ]
+}
