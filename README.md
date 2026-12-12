@@ -8,6 +8,7 @@ A small SSH host manager mod for the Herdr desktop app, in the spirit of Termix:
 - **Split**: open the session beside the current pane
 - Add / edit / delete hosts: name, host/IP, port, user, identity file, extra ssh options (e.g. `-J bastion`)
 - Hosts from `~/.ssh/config` are listed automatically (read-only; wildcards skipped, `Include` not followed)
+- **Groups**: give hosts a group (Office, Lab, VPS…) to list them under collapsible headers with an online count; ssh-config hosts can be grouped too (stored in `hosts.json`, `~/.ssh/config` is untouched)
 - Reachability dot per host (TCP check on the ssh port); hosts behind ProxyJump/ProxyCommand show grey
 - Passwords are never stored: ssh asks in the terminal (use keys or ssh-agent to skip it)
 - If ssh itself fails (exit 255) the pane stays open so the error can be read

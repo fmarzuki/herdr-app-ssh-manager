@@ -1,5 +1,6 @@
 // SSH Manager: a small list of SSH hosts. Click a host to open it in a new tab.
-// Saved hosts live in ~/.config/herdr-ssh/hosts.json; hosts from ~/.ssh/config are listed read-only.
+// Saved hosts live in ~/.config/herdr-ssh/hosts.json; hosts from ~/.ssh/config are listed read-only
+// (only their group is stored, in hosts.json). Hosts are shown in collapsible groups.
 // Passwords are never stored: ssh asks for them in the terminal (use keys or ssh-agent for none).
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
@@ -7,6 +8,7 @@ import { run, props, closeOverlay, theme, home, exec, readTextFile, checking, no
 
 const FIELDS = [
   { key: "name", label: "Name", placeholder: "web-prod" },
+  { key: "group", label: "Group (optional)", placeholder: "Office, Lab, VPS…" },
   { key: "host", label: "Host / IP", placeholder: "192.168.1.10 or example.com" },
   { key: "port", label: "Port", placeholder: "22" },
   { key: "user", label: "User", placeholder: "root" },
@@ -31,6 +33,11 @@ export default class SshManager extends View {
     this.formFocus = 0;
     this.confirmDelete = null;
     this.error = "";
+    this.loaded = false;
+    this.configGroups = {}; // ssh-config alias -> group
+    this.collapsed = [];    // folded group names
+    this.formFields = FIELDS;
+    this.editingConfig = null; // ssh-config alias whose group is being edited
 
     this.handle = cx.focus_handle();
     this.search = InputState.new({ placeholder: "Search hosts…" });
@@ -49,19 +56,22 @@ export default class SshManager extends View {
         this.raw = await readTextFile(this.path);
         const data = this.raw ? JSON.parse(this.raw) : { hosts: [] };
         this.hosts = Array.isArray(data.hosts) ? data.hosts : [];
+        this.configGroups = data.configGroups && typeof data.configGroups === "object" ? data.configGroups : {};
+        this.collapsed = Array.isArray(data.collapsed) ? data.collapsed : [];
       } catch (e) {
         this.error = `Cannot read ${this.path}: ${e}`;
       }
       try {
         this.configHosts = parseSshConfig(await readTextFile(`${home()}/.ssh/config`));
       } catch (_) { this.configHosts = []; }
+      this.loaded = true;
       cx.notify();
       this.probeAll(cx);
     });
   }
 
   async save(cx) {
-    const text = JSON.stringify({ hosts: this.hosts }, null, 2) + "\n";
+    const text = JSON.stringify({ hosts: this.hosts, configGroups: this.configGroups, collapsed: this.collapsed }, null, 2) + "\n";
     try {
       if (checking()) return;
       // Atomic write via a temp file; exec is not limited to the app folder.
@@ -77,14 +87,38 @@ export default class SshManager extends View {
   }
 
   all() {
-    return [...this.hosts.map((h) => ({ ...h, source: "saved" })), ...this.configHosts];
+    return [
+      ...this.hosts.map((h) => ({ ...h, source: "saved" })),
+      ...this.configHosts.map((h) => ({ ...h, group: this.configGroups[h.name] ?? "" })),
+    ];
+  }
+
+  groupNames() {
+    return [...new Set(this.all().map((h) => (h.group ?? "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  }
+
+  // Filtered hosts in groups: named groups A-Z, then ungrouped. Folding is ignored while searching.
+  groups() {
+    const f = this.filter.trim().toLowerCase();
+    const list = f ? this.all().filter((h) => [h.name, h.host, h.user, h.group].some((v) => (v ?? "").toLowerCase().includes(f))) : this.all();
+    const map = new Map();
+    for (const h of list) {
+      const g = (h.group ?? "").trim();
+      if (!map.has(g)) map.set(g, []);
+      map.get(g).push(h);
+    }
+    const names = [...map.keys()].sort((a, b) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)));
+    return names.map((name) => ({ name, label: name || "Ungrouped", hosts: map.get(name), collapsed: !f && this.collapsed.includes(name) }));
   }
 
   visible() {
-    const f = this.filter.trim().toLowerCase();
-    const list = this.all();
-    if (!f) return list;
-    return list.filter((h) => [h.name, h.host, h.user].some((v) => (v ?? "").toLowerCase().includes(f)));
+    return this.groups().flatMap((g) => (g.collapsed ? [] : g.hosts));
+  }
+
+  toggleGroup(name, cx) {
+    this.collapsed = this.collapsed.includes(name) ? this.collapsed.filter((n) => n !== name) : [...this.collapsed, name];
+    cx.notify();
+    cx.spawn(async (cx) => this.save(cx));
   }
 
   // ---------- reachability ----------
@@ -134,9 +168,12 @@ export default class SshManager extends View {
   // ---------- form ----------
   openForm(h, cx) {
     this.releaseForm();
-    this.editing = h?.id ?? null;
+    const configOnly = h?.source === "config";
+    this.editing = configOnly ? null : (h?.id ?? null);
+    this.editingConfig = configOnly ? h.name : null;
+    this.formFields = configOnly ? FIELDS.filter((f) => f.key === "group") : FIELDS;
     this.error = "";
-    this.form = FIELDS.map((f, i) => {
+    this.form = this.formFields.map((f, i) => {
       const s = InputState.new({ placeholder: f.placeholder, value: h ? String(h[f.key] ?? "") : (f.key === "port" ? "22" : "") });
       s.on("focus", (_e, cx) => { this.formFocus = i; cx.notify(); });
       s.on("submit", (_e, cx) => this.submitForm(cx));
@@ -157,12 +194,22 @@ export default class SshManager extends View {
     this.releaseForm();
     this.mode = "list";
     this.editing = null;
+    this.editingConfig = null;
     this.search.focus();
     cx.notify();
   }
 
   submitForm(cx) {
-    const v = Object.fromEntries(FIELDS.map((f, i) => [f.key, this.form[i].value().trim()]));
+    const v = Object.fromEntries(this.formFields.map((f, i) => [f.key, this.form[i].value().trim()]));
+    if (this.editingConfig) {
+      const alias = this.editingConfig;
+      const next = { ...this.configGroups };
+      if (v.group) next[alias] = v.group; else delete next[alias];
+      this.configGroups = next;
+      this.closeForm(cx);
+      cx.spawn(async (cx) => this.save(cx));
+      return;
+    }
     if (!v.host) { this.error = "Host is required."; cx.notify(); return; }
     if (v.port && !/^\d{1,5}$/.test(v.port)) { this.error = "Port must be a number."; cx.notify(); return; }
     const entry = { ...v, name: v.name || v.host, port: v.port || "22" };
@@ -237,14 +284,42 @@ export default class SshManager extends View {
         .child(div().text_size(11.5).truncate().text_color(t.dim).child(target)))
       .when(h.source === "config", (el) => el.child(div().px(6).py(1).rounded(4).border_1().border_color(t.border).text_size(10.5).text_color(t.dim).child("ssh config")))
       .child(this.chip(`split-${h.id}`, "Split", null, () => this.connect(h, "split")))
+      .when(h.source === "config", (el) => el.child(this.chip(`grp-edit-${h.id}`, "Group", null, (_e, cx) => this.openForm(h, cx))))
       .when(h.source === "saved", (el) => el
         .child(this.chip(`edit-${h.id}`, "Edit", null, (_e, cx) => this.openForm(h, cx)))
         .child(this.chip(`del-${h.id}`, this.confirmDelete === h.id ? "Confirm?" : "Delete", this.confirmDelete === h.id ? t.ansi1 : null, (_e, cx) => this.remove(h, cx))));
   }
 
+  groupHeader(g) {
+    const t = theme();
+    const up = g.hosts.filter((h) => this.status[h.id] === "up").length;
+    return h_flex().id(`grp-${g.name}`).px(6).pt(8).pb(3).gap(6).items_center().cursor_pointer().rounded(6)
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => this.toggleGroup(g.name, cx))
+      .child(div().w(12).text_size(10).text_color(t.dim).child(g.collapsed ? "▸" : "▾"))
+      .child(div().text_size(11.5).font_semibold().text_color(g.name ? t.muted : t.dim).child(g.label.toUpperCase()))
+      .child(div().text_size(11).text_color(t.dim).child(`${g.hosts.length}`))
+      .child(div().flex_1())
+      .child(div().text_size(10.5).text_color(up ? t.ansi2 : t.dim).child(`${up}/${g.hosts.length} online`));
+  }
+
+  renderGroups() {
+    const groups = this.groups();
+    const showHeaders = groups.length > 1 || (groups[0]?.name ?? "") !== "";
+    const items = [];
+    let i = 0;
+    for (const g of groups) {
+      if (showHeaders) items.push(this.groupHeader(g));
+      if (g.collapsed) continue;
+      for (const h of g.hosts) items.push(this.row(h, i++));
+    }
+    return items;
+  }
+
   renderList() {
     const t = theme();
     const list = this.visible();
+    const anyMatch = this.groups().length > 0;
     if (this.sel >= list.length) this.sel = Math.max(0, list.length - 1);
     return v_flex().flex_1().min_h(0).gap(10)
       .child(h_flex().gap(8).items_center()
@@ -252,23 +327,28 @@ export default class SshManager extends View {
           .child(Input.new(this.search).w_full().text_size(12.5).text_color(t.foreground)))
         .child(this.button("ssh-refresh", "↻", false, (_e, cx) => this.reload(cx)))
         .child(this.button("ssh-add", "+ Add host", true, (_e, cx) => this.openForm(null, cx))))
-      .child(list.length === 0
+      .child(!anyMatch
         ? v_flex().flex_1().items_center().justify_center().gap(6).text_color(t.dim).text_size(12.5)
-            .child(this.all().length ? "No host matches." : "No hosts yet.")
-            .when(!this.all().length, (el) => el.child(div().text_size(11.5).child("Add one, or define hosts in ~/.ssh/config.")))
-        : v_flex().id("ssh-list").flex_1().min_h(0).gap(2).overflow_y_scrollbar().children(list.map((h, i) => this.row(h, i))))
+            .child(!this.loaded ? "Loading…" : this.all().length ? "No host matches." : "No hosts yet.")
+            .when(this.loaded && !this.all().length, (el) => el.child(div().text_size(11.5).child("Add one, or define hosts in ~/.ssh/config.")))
+        : v_flex().id("ssh-list").flex_1().min_h(0).gap(2).overflow_y_scrollbar().children(this.renderGroups()))
       .child(div().text_size(11).text_color(t.dim).child("Enter/click: connect in new tab · ↑↓ select · Split: open beside current pane"));
   }
 
   renderForm() {
     const t = theme();
     return v_flex().flex_1().min_h(0).gap(2)
-      .child(div().text_size(13).font_semibold().pb(4).child(this.editing ? "Edit host" : "New host"))
-      .child(v_flex().id("ssh-form").flex_1().min_h(0).overflow_y_scrollbar().children(FIELDS.map((f, i) =>
+      .child(div().text_size(13).font_semibold().pb(4).child(this.editingConfig ? `Group for ${this.editingConfig} (from ~/.ssh/config)` : this.editing ? "Edit host" : "New host"))
+      .child(v_flex().id("ssh-form").flex_1().min_h(0).overflow_y_scrollbar().children(this.formFields.map((f, i) =>
         v_flex()
           .child(div().pt(10).pb(5).text_size(11.5).text_color(t.dim).child(f.label))
           .child(Input.new(this.form[i]).h(34).px(10).rounded(8).border_1()
-            .border_color(this.formFocus === i ? t.accent : t.input).bg(t.background).text_size(12.5).text_color(t.foreground)))))
+            .border_color(this.formFocus === i ? t.accent : t.input).bg(t.background).text_size(12.5).text_color(t.foreground))
+          .when(f.key === "group" && this.groupNames().length > 0, (el) => el.child(h_flex().pt(6).gap(4).flex_wrap()
+            .children(this.groupNames().map((name) => this.chip(`grp-pick-${name}`, name, null, (_e, cx) => {
+              this.form[i].set_value(name); this.form[i].focus(); cx.notify();
+            })))
+            .child(this.chip("grp-pick-none", "× none", null, (_e, cx) => { this.form[i].set_value(""); this.form[i].focus(); cx.notify(); })))))))
       .child(div().pt(8).text_size(11).text_color(t.dim).child("Password? Leave it out: ssh will ask in the terminal. Tab moves between fields, Esc goes back."))
       .child(h_flex().pt(12).gap(8).justify_end()
         .child(this.button("ssh-cancel", "Cancel", false, (_e, cx) => this.closeForm(cx)))
