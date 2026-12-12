@@ -1,10 +1,13 @@
 // SSH Manager: a small list of SSH hosts. Click a host to open it in a new tab.
 // Saved hosts live in ~/.config/herdr-ssh/hosts.json; hosts from ~/.ssh/config are listed read-only
 // (only their group is stored, in hosts.json). Hosts are shown in collapsible groups.
+// Everything follows a machine: by default the shown space's. Its hosts.json and ssh config are read
+// there, reachability is checked from there, and sessions open in a space on that machine, so they
+// show up on every Herdr window connected to it (open it from another device inside a space of this machine).
 // Passwords are never stored: ssh asks for them in the terminal (use keys or ssh-agent for none).
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { run, props, closeOverlay, theme, home, exec, readTextFile, checking, notify } from "herdr";
+import { run, props, closeOverlay, theme, home, exec, readTextFile, checking, notify, spaces, machines } from "herdr";
 
 const FIELDS = [
   { key: "name", label: "Name", placeholder: "web-prod" },
@@ -20,7 +23,9 @@ const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
 
 export default class SshManager extends View {
   init(_props, cx) {
-    this.path = `${home()}/.config/herdr-ssh/hosts.json`;
+    this.machine = spaces().find((sp) => sp.active)?.machine ?? null; // null: this computer
+    this.homeDir = null;    // home folder on this.machine
+    this.path = null;
     this.hosts = [];        // saved hosts
     this.configHosts = [];  // from ~/.ssh/config
     this.raw = null;        // file text as last read/written (for safe writes)
@@ -50,10 +55,40 @@ export default class SshManager extends View {
   }
 
   // ---------- data ----------
+  on() { return this.machine ? { on: this.machine } : {}; }
+
+  machineLabel(m = this.machine) { return m ?? "this computer"; }
+
+  setMachine(m, cx) {
+    if (m === this.machine) return;
+    this.machine = m;
+    this.homeDir = null;
+    this.hosts = []; this.configHosts = []; this.configGroups = {}; this.collapsed = [];
+    this.status = {}; this.raw = null; this.loaded = false; this.error = ""; this.sel = 0;
+    cx.notify();
+    this.reload(cx);
+  }
+
   reload(cx) {
     cx.spawn(async (cx) => {
+      const machine = this.machine;
+      if (!this.homeDir) {
+        try {
+          this.homeDir = machine
+            ? (await exec("sh", ["-c", 'printf %s "$HOME"'], { on: machine, timeout: 10000 })).stdout.trim()
+            : home();
+        } catch (e) {
+          if (machine !== this.machine) return;
+          this.error = `Cannot reach ${machine}: ${e}`;
+          this.loaded = true;
+          cx.notify();
+          return;
+        }
+      }
+      if (machine !== this.machine) return;
+      this.path = `${this.homeDir}/.config/herdr-ssh/hosts.json`;
       try {
-        this.raw = await readTextFile(this.path);
+        this.raw = await readTextFile(this.path, this.on());
         const data = this.raw ? JSON.parse(this.raw) : { hosts: [] };
         this.hosts = Array.isArray(data.hosts) ? data.hosts : [];
         this.configGroups = data.configGroups && typeof data.configGroups === "object" ? data.configGroups : {};
@@ -62,7 +97,7 @@ export default class SshManager extends View {
         this.error = `Cannot read ${this.path}: ${e}`;
       }
       try {
-        this.configHosts = parseSshConfig(await readTextFile(`${home()}/.ssh/config`));
+        this.configHosts = parseSshConfig(await readTextFile(`${this.homeDir}/.ssh/config`, this.on()));
       } catch (_) { this.configHosts = []; }
       this.loaded = true;
       cx.notify();
@@ -73,9 +108,9 @@ export default class SshManager extends View {
   async save(cx) {
     const text = JSON.stringify({ hosts: this.hosts, configGroups: this.configGroups, collapsed: this.collapsed }, null, 2) + "\n";
     try {
-      if (checking()) return;
+      if (checking() || !this.path) return;
       // Atomic write via a temp file; exec is not limited to the app folder.
-      const r = await exec("sh", ["-c", 'mkdir -p "$(dirname "$1")" && printf %s "$2" > "$1.tmp" && chmod 600 "$1.tmp" && mv "$1.tmp" "$1"', "save", this.path, text]);
+      const r = await exec("sh", ["-c", 'mkdir -p "$(dirname "$1")" && printf %s "$2" > "$1.tmp" && chmod 600 "$1.tmp" && mv "$1.tmp" "$1"', "save", this.path, text], this.on());
       if (r.code !== 0) throw new Error(r.stderr.trim() || `exit ${r.code}`);
       this.raw = text;
       this.error = "";
@@ -134,7 +169,7 @@ export default class SshManager extends View {
     cx.spawn(async (cx) => {
       let ok = false;
       try {
-        const r = await exec("timeout", ["3", "bash", "-c", 'exec 3<>"/dev/tcp/$1/$2"', "probe", h.host, String(h.port || 22)], { timeout: 5000 });
+        const r = await exec("timeout", ["3", "bash", "-c", 'exec 3<>"/dev/tcp/$1/$2"', "probe", h.host, String(h.port || 22)], { timeout: 5000, ...this.on() });
         ok = r.code === 0;
       } catch (_) { ok = false; }
       this.status[h.id] = ok ? "up" : "down";
@@ -147,7 +182,7 @@ export default class SshManager extends View {
     if (h.source === "config") return ["ssh", h.name];
     const args = ["ssh"];
     if (h.port && String(h.port) !== "22") args.push("-p", String(h.port));
-    if (h.key) args.push("-i", h.key.replace(/^~(?=\/|$)/, home()));
+    if (h.key) args.push("-i", h.key.replace(/^~(?=\/|$)/, this.homeDir ?? "~"));
     if (h.options) args.push(...h.options.trim().split(/\s+/).filter(Boolean));
     args.push(h.user ? `${h.user}@${h.host}` : h.host);
     return args;
@@ -159,8 +194,13 @@ export default class SshManager extends View {
     const script = `echo ${q("→ " + cmd.replace(/'/g, ""))}; ${cmd}; ec=$?; ` +
       `if [ $ec -eq 255 ]; then printf '\\n[ssh failed, exit %s] Press Enter to close… ' $ec; read -r _; fi`;
     const argv = ["sh", "-c", script];
-    if (where === "split") run("terminal.open", { argv, place: "right", name: h.name, folder: home() });
-    else run("tab.new", { name: h.name, argv, folder: home() });
+    // Open on this.machine: in the shown space if it is there, else its first space, else a new space.
+    const all = spaces();
+    const shown = all.find((sp) => sp.active);
+    const space = shown && (shown.machine ?? null) === this.machine ? shown : all.find((sp) => (sp.machine ?? null) === this.machine);
+    if (where === "split" && space === shown) run("terminal.open", { argv, place: "right", name: h.name });
+    else if (space) run("tab.new", { name: h.name, argv, space: space.id });
+    else run("space.new", { name: "ssh", machine: this.machine ?? "", argv });
     const ov = props()?.overlay;
     if (ov) closeOverlay(ov);
   }
@@ -283,7 +323,7 @@ export default class SshManager extends View {
         .child(div().text_size(13).font_medium().truncate().text_color(t.foreground).child(h.name))
         .child(div().text_size(11.5).truncate().text_color(t.dim).child(target)))
       .when(h.source === "config", (el) => el.child(div().px(6).py(1).rounded(4).border_1().border_color(t.border).text_size(10.5).text_color(t.dim).child("ssh config")))
-      .child(this.chip(`split-${h.id}`, "Split", null, () => this.connect(h, "split")))
+      .when((spaces().find((sp) => sp.active)?.machine ?? null) === this.machine, (el) => el.child(this.chip(`split-${h.id}`, "Split", null, () => this.connect(h, "split"))))
       .when(h.source === "config", (el) => el.child(this.chip(`grp-edit-${h.id}`, "Group", null, (_e, cx) => this.openForm(h, cx))))
       .when(h.source === "saved", (el) => el
         .child(this.chip(`edit-${h.id}`, "Edit", null, (_e, cx) => this.openForm(h, cx)))
@@ -360,8 +400,17 @@ export default class SshManager extends View {
     const overlay = props()?.overlay;
     return v_flex().id("ssh-root").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .size_full().min_h(0).p(16).gap(12).bg(t.popover).text_color(t.foreground)
-      .child(h_flex().items_center()
-        .child(div().flex_1().text_size(15).font_semibold().child("SSH Manager"))
+      .child(h_flex().items_center().gap(8)
+        .child(div().text_size(15).font_semibold().child("SSH Manager"))
+        .child(div().flex_1().text_size(11.5).text_color(t.dim).truncate().child(`on ${this.machineLabel()}`))
+        .when(machines().length > 1, (el) => el.child(h_flex().gap(2).children(machines().map((m) => {
+          const cur = (m.name ?? null) === this.machine;
+          return div().id(`m-${m.name ?? "local"}`).px(7).py(2).rounded(5).text_size(11).cursor_pointer()
+            .bg(cur ? t.selected : t.popover).text_color(cur ? t.foreground : m.layout === "unavailable" ? t.dim : t.muted)
+            .hover((st) => st.bg(t.hover))
+            .on_click((_e, cx) => this.setMachine(m.name ?? null, cx))
+            .child(m.name ?? "local");
+        }))))
         .child(div().text_size(11).text_color(t.dim).child(overlay ? "Esc" : `${this.all().length} hosts`)))
       .when(Boolean(this.error), (el) => el.child(div().px(10).py(6).rounded(6).bg(t.raised).text_size(11.5).text_color(t.ansi1).child(this.error)))
       .child(this.mode === "form" ? this.renderForm() : this.renderList());

@@ -15,6 +15,14 @@ A small SSH host manager mod for the Herdr desktop app, in the spirit of Termix:
 
 Saved hosts live in `~/.config/herdr-ssh/hosts.json` (mode 600).
 
+## Using it from another device
+
+The manager follows the machine of the shown space: it reads that machine's `hosts.json` and `~/.ssh/config`, checks reachability from there, and opens sessions in a space on that machine. Sessions then run in that machine's herdr-core and show on every Herdr window connected to it.
+
+1. On the other device, add the machine that holds your hosts (Settings → Machines, or `hc machine add`).
+2. Install this mod there too (see Install).
+3. Open a space on that machine and open SSH Manager; the header says `on <machine>`. Other machines can be picked in the header.
+
 ## Install
 
 ```sh
