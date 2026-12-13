@@ -31,3 +31,13 @@ herdr-app check ~/.config/herdr-app/mods/ssh-manager
 ```
 
 Open it from the command palette: **SSH Manager** (dialog) or **SSH Manager (tab)**.
+
+## Shortcut
+
+`keys.json` binds **Ctrl+Shift+S** to open (and close) the dialog. Herdr does not load a mod's `keys.json` on its own: merge its `global` entry into `~/.config/herdr-app/keys.json` (keys are reloaded live):
+
+```json
+"ctrl-shift-s": "mod.open:ssh-manager"
+```
+
+If `ctrl-shift-s` is already bound there, pick another free key instead of replacing it.
