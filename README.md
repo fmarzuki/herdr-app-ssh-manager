@@ -2,6 +2,8 @@
 
 A small SSH host manager mod for the Herdr desktop app, in the spirit of Termix: keep a list of devices and open an SSH session to any of them in a new tab or split.
 
+![SSH Manager](docs/screenshot.png)
+
 ## Features
 
 - Host list with search; ↑↓ to select, Enter or click to connect in a new tab
